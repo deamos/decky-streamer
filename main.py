@@ -64,6 +64,41 @@ logger.handlers.clear()
 logger.addHandler(log_file_handler)
 logger.setLevel(logging.INFO)
 
+
+def _ensure_std_log_files():
+    """Ensure stdout/stderr log file handles and logger handler are open (e.g. if re-initialized after unload)."""
+    global std_out_file, std_err_file, log_file_handler
+    if std_out_file is None or std_out_file.closed:
+        truncate_if_large(std_out_file_path, MAX_STD_LOG_SIZE)
+        std_out_file = open(std_out_file_path, "a")
+    if std_err_file is None or std_err_file.closed:
+        truncate_if_large(std_err_file_path, MAX_STD_LOG_SIZE)
+        std_err_file = open(std_err_file_path, "a")
+    if not logger.handlers:
+        log_file_handler = RotatingFileHandler(
+            log_file,
+            maxBytes=MAX_LOG_SIZE,
+            backupCount=2
+        )
+        log_file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        logger.addHandler(log_file_handler)
+
+
+def _close_log_files():
+    """Close open log file handles on plugin unload."""
+    global std_out_file, std_err_file
+    for handle in (std_out_file, std_err_file):
+        try:
+            if handle is not None and not handle.closed:
+                handle.close()
+        except Exception:
+            pass
+    try:
+        logger.removeHandler(log_file_handler)
+        log_file_handler.close()
+    except Exception:
+        pass
+
 try:
     sys.path = [str(DEPSPATH / "psutil")] + sys.path
     import psutil
@@ -76,9 +111,10 @@ def find_gst_processes():
     pids = []
     for child in psutil.process_iter():
         try:
-            if "Decky-Streamer" in " ".join(child.cmdline()):
+            cmdline = " ".join(child.cmdline())
+            if "gst-launch-1.0" in cmdline and "Decky-Streaming-Sink" in cmdline:
                 pids.append(child.pid)
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
     return pids
 
@@ -88,7 +124,7 @@ def in_gamemode():
         try:
             if "gamescope-session" in " ".join(child.cmdline()):
                 return True
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             pass
     return False
 
@@ -421,6 +457,32 @@ def _gst_element_has_property(element: str, prop: str):
     return False
 
 
+def _build_va_h264_encoder_opts(rate_mode: str, video_bitrate: int, keyint_frames: int, bframes: int, preset: str):
+    """Build encoder options for gst-plugin-va's vah264enc, only setting properties exposed by the active VA driver."""
+    opts = []
+    if _gst_element_has_property("vah264enc", "rate-control"):
+        opts.append(f"rate-control={rate_mode}")
+    if _gst_element_has_property("vah264enc", "bitrate"):
+        opts.append(f"bitrate={video_bitrate}")
+    if rate_mode == "vbr" and _gst_element_has_property("vah264enc", "target-percentage"):
+        opts.append("target-percentage=75")
+    if _gst_element_has_property("vah264enc", "key-int-max"):
+        opts.append(f"key-int-max={keyint_frames}")
+    if bframes > 0 and _gst_element_has_property("vah264enc", "b-frames"):
+        opts.append(f"b-frames={bframes}")
+    preset_usage_map = {
+        "ultrafast": 7,
+        "superfast": 7,
+        "veryfast": 4,
+        "faster": 4,
+        "fast": 2,
+        "medium": 1,
+    }
+    if preset in preset_usage_map and _gst_element_has_property("vah264enc", "target-usage"):
+        opts.append(f"target-usage={preset_usage_map[preset]}")
+    return " ".join(opts)
+
+
 def _build_pipewire_source():
     """Build pipewiresrc element string with SystemMemory capsfilter and stability properties for PipeWire 1.6+."""
     props = ["do-timestamp=true"]
@@ -551,6 +613,7 @@ class Plugin:
     _legacy_denoise_binary_path = decky_plugin.DECKY_USER_HOME + "/homebrew/data/decky-streamer/librnnoise_ladspa.so"
     _bundled_denoise_binary_path = str(DEPSPATH / "librnnoise_ladspa.so")
     _watchdog_task = None
+    _stream_lock = None
     _wakeup_count = 1
     _settings = None
     _stream_start_time = None
@@ -558,6 +621,7 @@ class Plugin:
     _last_error_message: str = ""
     _stream_session_id: str = ""
     _stderr_last_mtime: float = 0.0
+    _health_process = None  # psutil.Process for the gst subprocess, reused so cpu_percent() has a baseline
     _watchdog_tick: int = 0
     _user_requested_stop: bool = False
     _recovery_pending: bool = False
@@ -580,13 +644,34 @@ class Plugin:
     async def set_wakeup_count(self, new_count):
         self._wakeup_count = new_count
 
+    def _get_stream_lock(self):
+        if self._stream_lock is None:
+            self._stream_lock = asyncio.Lock()
+        return self._stream_lock
+
     async def clear_rogue_gst_processes(self):
         gst_pids = find_gst_processes()
         curr_pid = self._streaming_process.pid if self._streaming_process is not None else None
+        curr_pgid = None
+        if curr_pid is not None:
+            try:
+                curr_pgid = os.getpgid(curr_pid)
+            except (ProcessLookupError, OSError):
+                curr_pgid = None
         for pid in gst_pids:
-            if pid != curr_pid:
-                logger.info(f"Killing rogue process {pid}")
+            if pid == curr_pid:
+                continue
+            if curr_pgid is not None:
+                try:
+                    if os.getpgid(pid) == curr_pgid:
+                        continue
+                except (ProcessLookupError, OSError):
+                    continue
+            logger.info(f"Killing rogue process {pid}")
+            try:
                 os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
     def _clear_reconnect_state(self):
         self._reconnect_active = False
@@ -676,7 +761,12 @@ class Plugin:
                     # Periodically capture process health and stderr tail for postmortem diagnostics.
                     if self._watchdog_tick % 5 == 0:
                         try:
-                            proc = psutil.Process(self._streaming_process.pid)
+                            if self._health_process is None or self._health_process.pid != self._streaming_process.pid:
+                                # cpu_percent(interval=None) measures since the previous call on the same object,
+                                # so a new Process reads 0.0 once; later samples reuse it and report real usage.
+                                self._health_process = psutil.Process(self._streaming_process.pid)
+                                self._health_process.cpu_percent(interval=None)
+                            proc = self._health_process
                             cpu_pct = proc.cpu_percent(interval=None)
                             rss_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
                             logger.info(
@@ -702,23 +792,33 @@ class Plugin:
                 logger.exception(f"Watchdog exception! {str(e)}")
 
             # Restart streaming on sleep wake up to resolve issues
-            wakeup_count = int(get_cmd_output("cat /sys/power/wakeup_count", log=False))
-            prev_wakeup_count = await Plugin.get_wakeup_count(self)
-            
-            if wakeup_count > prev_wakeup_count + 1:
-                if await Plugin.is_streaming(self, verbose=False, include_reconnect=False):
-                    await asyncio.sleep(1)
-                    logger.warn("Wakeup from sleep detected, restarting stream")
-                    await Plugin.stop_streaming(self)
-                    await Plugin.start_streaming(self)
-                await Plugin.set_wakeup_count(self, wakeup_count)
+            try:
+                with open("/sys/power/wakeup_count", "r") as f:
+                    wakeup_count = int(f.read().strip())
+                prev_wakeup_count = await Plugin.get_wakeup_count(self)
+
+                if wakeup_count > prev_wakeup_count + 1:
+                    if await Plugin.is_streaming(self, verbose=False, include_reconnect=False):
+                        await asyncio.sleep(1)
+                        logger.warn("Wakeup from sleep detected, restarting stream")
+                        await Plugin.stop_streaming(self)
+                        await Plugin.start_streaming(self)
+                    await Plugin.set_wakeup_count(self, wakeup_count)
+            except Exception as e:
+                logger.debug(f"Could not read wakeup_count: {e}")
 
             await asyncio.sleep(2)
 
     async def start_streaming(self):
         """Start the RTMP streaming process"""
+        async with Plugin._get_stream_lock(self):
+            return await Plugin._start_streaming_locked(self)
+
+    async def _start_streaming_locked(self):
+        """Internal start_streaming implementation; caller must hold _stream_lock."""
         try:
             logger.info("Starting stream")
+            _ensure_std_log_files()
             self._user_requested_stop = False
             self._recovery_pending = False
             if not self._reconnect_active:
@@ -836,15 +936,6 @@ class Plugin:
             rate_mode = self._rateControl if self._rateControl in ["cbr", "vbr"] else "cbr"
             preset = self._encoderPreset if self._encoderPreset else "veryfast"
 
-            encoder = "vaapih264enc"
-            if rate_mode == "cbr":
-                encoder_opts = f"rate-control=cbr bitrate={self._videoBitrate} keyframe-period={keyint_frames}"
-            else:
-                encoder_opts = f"rate-control=vbr bitrate={self._videoBitrate} target-percentage=75 keyframe-period={keyint_frames}"
-
-            if self._bframes > 0:
-                encoder_opts += f" max-bframes={self._bframes}"
-
             preset_quality_map = {
                 "ultrafast": 7,
                 "superfast": 7,
@@ -853,18 +944,55 @@ class Plugin:
                 "fast": 2,
                 "medium": 1
             }
-            if preset in preset_quality_map:
-                encoder_opts += f" quality-level={preset_quality_map[preset]}"
 
-            # Software encoder fallback (e.g. if VA-API has repeated disconnects)
-            if self._force_software_encoder or not _gst_has_element("vaapih264enc"):
-                encoder = "x264enc" if _gst_has_element("x264enc") else "vaapih264enc"
-                if encoder == "x264enc":
-                    encoder_opts = (
-                        f"pass={rate_mode} bitrate={self._videoBitrate} "
-                        f"speed-preset={preset} tune=zerolatency "
-                        f"key-int-max={keyint_frames} bframes={self._bframes}"
-                    )
+            # Encoder selection: prefer vaapih264enc (SteamOS <=3.8), fall back to vah264enc
+            # (gst-plugin-va on SteamOS 3.9+ / GStreamer 1.28+), then software x264enc.
+            if not self._force_software_encoder and _gst_has_element("vaapih264enc"):
+                encoder = "vaapih264enc"
+                if rate_mode == "cbr":
+                    encoder_opts = f"rate-control=cbr bitrate={self._videoBitrate} keyframe-period={keyint_frames}"
+                else:
+                    encoder_opts = f"rate-control=vbr bitrate={self._videoBitrate} target-percentage=75 keyframe-period={keyint_frames}"
+
+                if self._bframes > 0:
+                    encoder_opts += f" max-bframes={self._bframes}"
+                if preset in preset_quality_map:
+                    encoder_opts += f" quality-level={preset_quality_map[preset]}"
+            elif not self._force_software_encoder and _gst_has_element("vah264enc"):
+                encoder = "vah264enc"
+                encoder_opts = _build_va_h264_encoder_opts(
+                    rate_mode=rate_mode,
+                    video_bitrate=self._videoBitrate,
+                    keyint_frames=keyint_frames,
+                    bframes=self._bframes,
+                    preset=preset,
+                )
+            elif _gst_has_element("x264enc"):
+                encoder = "x264enc"
+                encoder_opts = (
+                    f"pass={rate_mode} bitrate={self._videoBitrate} "
+                    f"speed-preset={preset} tune=zerolatency "
+                    f"key-int-max={keyint_frames} bframes={self._bframes}"
+                )
+            elif _gst_has_element("vah264enc"):
+                encoder = "vah264enc"
+                encoder_opts = _build_va_h264_encoder_opts(
+                    rate_mode=rate_mode,
+                    video_bitrate=self._videoBitrate,
+                    keyint_frames=keyint_frames,
+                    bframes=self._bframes,
+                    preset=preset,
+                )
+            else:
+                encoder = "vaapih264enc"
+                if rate_mode == "cbr":
+                    encoder_opts = f"rate-control=cbr bitrate={self._videoBitrate} keyframe-period={keyint_frames}"
+                else:
+                    encoder_opts = f"rate-control=vbr bitrate={self._videoBitrate} target-percentage=75 keyframe-period={keyint_frames}"
+                if self._bframes > 0:
+                    encoder_opts += f" max-bframes={self._bframes}"
+                if preset in preset_quality_map:
+                    encoder_opts += f" quality-level={preset_quality_map[preset]}"
 
             aac_encoder = _get_aac_encoder_element()
             logger.info(
@@ -951,17 +1079,17 @@ class Plugin:
                 self._stream_error = True
                 try:
                     std_err_file.flush()
-                    with open(std_err_file_path, 'r') as f:
-                        stderr_content = f.read()
-                        self._last_error_message = self._friendly_error_from_stderr(stderr_content)
-                        if stderr_content and not self._last_error_message:
-                            logger.error(f"GStreamer stderr: {stderr_content[:2000]}")
+                    stderr_content = _tail_text(std_err_file_path, line_count=100)
+                    self._last_error_message = self._friendly_error_from_stderr(stderr_content)
+                    if stderr_content and not self._last_error_message:
+                        logger.error(f"GStreamer stderr: {stderr_content[:2000]}")
                 except Exception as read_err:
                     self._last_error_message = "Stream ended unexpectedly (see decky-streamer-std-err.log)"
                     logger.error(f"Could not read stderr: {read_err}")
                 logger.error(
                     f"[stream:{self._stream_session_id}] startup failure stderr tail:\n{_tail_text(std_err_file_path)}"
                 )
+                self._health_process = None
                 await Plugin.cleanup_decky_pa_sink(self)
                 return False
             if proc.poll() is not None:
@@ -971,12 +1099,11 @@ class Plugin:
                 self._stream_error = True
                 try:
                     std_err_file.flush()
-                    with open(std_err_file_path, 'r') as f:
-                        stderr_content = f.read()
-                        _parse_err = getattr(Plugin, "_friendly_error_from_stderr")
-                        self._last_error_message = _parse_err(stderr_content) or f"Stream ended unexpectedly (exit code: {exit_code})"
-                        if stderr_content:
-                            logger.error(f"GStreamer stderr: {stderr_content[:2000]}")
+                    stderr_content = _tail_text(std_err_file_path, line_count=100)
+                    _parse_err = getattr(Plugin, "_friendly_error_from_stderr")
+                    self._last_error_message = _parse_err(stderr_content) or f"Stream ended unexpectedly (exit code: {exit_code})"
+                    if stderr_content:
+                        logger.error(f"GStreamer stderr: {stderr_content[:2000]}")
                 except Exception as read_err:
                     self._last_error_message = f"Stream ended unexpectedly (exit code: {exit_code})"
                     logger.error(f"Could not read stderr: {read_err}")
@@ -984,6 +1111,7 @@ class Plugin:
                     f"[stream:{self._stream_session_id}] immediate exit stderr tail:\n{_tail_text(std_err_file_path)}"
                 )
                 self._streaming_process = None
+                self._health_process = None
                 await Plugin.cleanup_decky_pa_sink(self)
                 return False
             
@@ -994,11 +1122,61 @@ class Plugin:
         except Exception as e:
             logger.error(f"Exception in start_streaming: {str(e)}")
             logger.error(traceback.format_exc())
-            await Plugin.stop_streaming(self)
+            await Plugin._stop_streaming_locked(self)
             return False
+
+    @staticmethod
+    async def _wait_for_process_group_exit(proc, pgid, timeout: float) -> bool:
+        """Wait asynchronously for both the direct child and its process group to exit."""
+        deadline = time.monotonic() + timeout
+        own_pgrp = os.getpgrp()
+        while time.monotonic() < deadline:
+            proc_done = proc.poll() is not None
+            group_alive = False
+            if pgid is not None and pgid != own_pgrp:
+                try:
+                    os.killpg(pgid, 0)
+                    group_alive = True
+                except ProcessLookupError:
+                    group_alive = False
+                except OSError:
+                    group_alive = False
+            if proc_done and not group_alive:
+                return True
+            await asyncio.sleep(0.1)
+        return proc.poll() is not None and (
+            pgid is None or pgid == own_pgrp or not Plugin._is_pgid_alive(pgid)
+        )
+
+    @staticmethod
+    def _is_pgid_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except (ProcessLookupError, OSError):
+            return False
+
+    @staticmethod
+    def _signal_process_group(proc, pgid, sig):
+        """Send signal to the streaming process group, falling back to direct child."""
+        if pgid is not None and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, sig)
+                return
+            except (ProcessLookupError, OSError):
+                pass
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
 
     async def stop_streaming(self):
         """Stop the streaming process"""
+        async with Plugin._get_stream_lock(self):
+            return await Plugin._stop_streaming_locked(self)
+
+    async def _stop_streaming_locked(self):
+        """Internal stop_streaming implementation; caller must hold _stream_lock."""
         logger.info("Stopping stream")
         self._user_requested_stop = True
         self._recovery_pending = False
@@ -1008,46 +1186,55 @@ class Plugin:
             logger.info("Cancelling active reconnect loop")
             Plugin._clear_reconnect_state(self)
             self._stream_start_time = None
+            self._health_process = None
             self._rtmp_disconnect_streak = 0
             self._last_rtmp_disconnect_at = 0.0
             self._force_software_encoder = False
             self._effective_fps_override = 0
+            await Plugin.clear_rogue_gst_processes(self)
             return
         if await Plugin.is_streaming(self) == False:
             logger.info("Error: No streaming process to stop")
+            self._health_process = None
+            await Plugin.clear_rogue_gst_processes(self)
             return
             
-        logger.info("Sending SIGINT")
+        logger.info("Sending SIGINT to streaming process group")
         proc = self._streaming_process
         self._streaming_process = None
+        self._health_process = None
         self._stream_start_time = None
         self._rtmp_disconnect_streak = 0
         self._last_rtmp_disconnect_at = 0.0
         self._force_software_encoder = False
         self._effective_fps_override = 0
-        proc.send_signal(signal.SIGINT)
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, OSError):
+            pgid = None
+
+        Plugin._signal_process_group(proc, pgid, signal.SIGINT)
         logger.info("SIGINT sent. Waiting...")
         
-        try:
-            proc.wait(timeout=10)
-        except (subprocess.TimeoutExpired, Exception):
-            logger.warn("Could not interrupt gstreamer, killing instead")
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except (subprocess.TimeoutExpired, Exception):
-                try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    pass
+        exited = await Plugin._wait_for_process_group_exit(proc, pgid, timeout=10.0)
+        if not exited:
+            logger.warn("Could not interrupt gstreamer, terminating instead")
+            Plugin._signal_process_group(proc, pgid, signal.SIGTERM)
+            exited = await Plugin._wait_for_process_group_exit(proc, pgid, timeout=3.0)
+        if not exited:
+            logger.warn("Could not terminate gstreamer, killing process group")
+            Plugin._signal_process_group(proc, pgid, signal.SIGKILL)
+            await Plugin._wait_for_process_group_exit(proc, pgid, timeout=2.0)
             await Plugin.clear_rogue_gst_processes(self)
             # Allow PipeWire/VAAPI to release resources after hard kill
             await asyncio.sleep(1)
+        else:
+            await Plugin.clear_rogue_gst_processes(self)
+        # Reap direct child if still uncollected
+        try:
+            proc.poll()
+        except Exception:
+            pass
         logger.info("Waiting finished. Streaming stopped!")
         await Plugin.cleanup_decky_pa_sink(self)
         return
@@ -1126,6 +1313,7 @@ class Plugin:
             
             # Clean up
             self._streaming_process = None
+            self._health_process = None
             self._stream_start_time = None
             await Plugin.cleanup_decky_pa_sink(self)
             return False
@@ -1824,6 +2012,7 @@ class Plugin:
         }
 
     async def _main(self):
+        _ensure_std_log_files()
         _reset_gst_registry_cache()
         env = get_pulse_env()
         os.environ["XDG_RUNTIME_DIR"] = env.get("XDG_RUNTIME_DIR", "/run/user/1000")
@@ -1831,14 +2020,25 @@ class Plugin:
             os.environ["PULSE_SERVER"] = env["PULSE_SERVER"]
         os.environ["HOME"] = decky_plugin.DECKY_USER_HOME
         loop = asyncio.get_event_loop()
-        self._watchdog_task = loop.create_task(Plugin.watchdog(self))
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = loop.create_task(Plugin.watchdog(self))
         await Plugin.loadConfig(self)
         return
 
     async def _unload(self):
         logger.info("Unload was called")
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
+            try:
+                await self._watchdog_task
+            except asyncio.CancelledError:
+                pass
+            self._watchdog_task = None
         if await Plugin.is_streaming(self):
             logger.info("Cleaning up")
             await Plugin.stop_streaming(self)
+        else:
+            await Plugin.clear_rogue_gst_processes(self)
         await Plugin.saveConfig(self)
+        _close_log_files()
         return
