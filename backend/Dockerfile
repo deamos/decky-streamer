@@ -7,7 +7,7 @@ FROM ghcr.io/steamdeckhomebrew/holo-base:latest
 # libfdk-aac and faac are bundled because newer SteamOS releases upgrade FFmpeg (breaking gst-libav's avenc_aac),
 # while libfdk-aac.so.2 and libfaac.so.0 only depend on libc/libm.
 RUN mkdir /pacman && pacman -Sydd --noconfirm --root /pacman --dbpath /var/lib/pacman \
-    gstreamer-vaapi \
+    gst-plugin-va \
     gst-plugin-pipewire \
     gst-plugins-bad \
     gst-plugins-bad-libs \

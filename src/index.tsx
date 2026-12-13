@@ -115,9 +115,61 @@ const getSelectedOption = <T,>(options: DropdownOption[], value: T | null | unde
 
 class DeckyStreamerLogic {
   serverAPI: ServerAPI;
+  private errorMonitorInterval: ReturnType<typeof setInterval> | null = null;
+  private errorMonitorInFlight: boolean = false;
+  private lastNotifiedError: string = "";
 
   constructor(serverAPI: ServerAPI) {
     this.serverAPI = serverAPI;
+  }
+
+  clearNotifiedError = () => {
+    this.lastNotifiedError = "";
+  }
+
+  notifyStreamErrorOnce = (message: string) => {
+    const msg = message || "Stream connection lost";
+    if (this.lastNotifiedError === msg) {
+      return;
+    }
+    this.lastNotifiedError = msg;
+    this.notify("Stream Error", 5000, msg);
+  }
+
+  startBackgroundErrorMonitor = () => {
+    if (this.errorMonitorInterval !== null) {
+      return;
+    }
+    this.errorMonitorInterval = setInterval(async () => {
+      if (this.errorMonitorInFlight) {
+        return;
+      }
+      this.errorMonitorInFlight = true;
+      try {
+        const status = await this.serverAPI.callPluginMethod('get_stream_status', {});
+        const statusResult = status.result as { streaming: boolean; error: boolean; error_message: string; duration: number } | null;
+        if (statusResult) {
+          if (statusResult.error) {
+            this.notifyStreamErrorOnce(statusResult.error_message || "Stream connection lost");
+          }
+          if (!statusResult.streaming) {
+            this.stopBackgroundErrorMonitor();
+          }
+        }
+      } catch (err) {
+        console.error("Background stream status poll error", err);
+      } finally {
+        this.errorMonitorInFlight = false;
+      }
+    }, 3000);
+  }
+
+  stopBackgroundErrorMonitor = () => {
+    if (this.errorMonitorInterval !== null) {
+      clearInterval(this.errorMonitorInterval);
+      this.errorMonitorInterval = null;
+    }
+    this.errorMonitorInFlight = false;
   }
 
   notify = async (message: string, duration: number = 1000, body: string = "") => {
@@ -215,10 +267,26 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
     return STREAMING_PLATFORMS[selectedPlatform as keyof typeof STREAMING_PLATFORMS]?.url || "";
   };
 
-  const initState = async () => {
+  const initState = async (isCancelled?: () => boolean) => {
     try {
-      const getIsStreamingResponse = await serverAPI.callPluginMethod('is_streaming', {});
-      setStreaming(getIsStreamingResponse.result === true);
+      const statusResponse = await serverAPI.callPluginMethod('get_stream_status', {});
+      if (isCancelled?.()) return;
+      const statusResult = statusResponse.result as { streaming: boolean; error: boolean; error_message: string; duration: number } | null;
+      if (statusResult) {
+        setStreaming(statusResult.streaming === true);
+        setStreamDuration(statusResult.streaming ? (statusResult.duration || 0) : 0);
+        setStreamError(statusResult.error === true);
+        setStreamErrorMessage(statusResult.error ? (statusResult.error_message || "Stream connection lost") : "");
+        if (statusResult.streaming) {
+          logic.startBackgroundErrorMonitor();
+        } else {
+          logic.stopBackgroundErrorMonitor();
+        }
+      } else {
+        const getIsStreamingResponse = await serverAPI.callPluginMethod('is_streaming', {});
+        if (isCancelled?.()) return;
+        setStreaming(getIsStreamingResponse.result === true);
+      }
 
       const getMicEnabled = await serverAPI.callPluginMethod('is_mic_enabled', {});
       setMicrophone(getMicEnabled.result === true);
@@ -325,9 +393,12 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
 
       // Get detected display resolution
       const getDetectedRes = await serverAPI.callPluginMethod('get_detected_resolution', {});
+      if (isCancelled?.()) return;
       setDetectedResolution(getDetectedRes.result as string || "");
     } finally {
-      setIsLoading(false);
+      if (!isCancelled?.()) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -512,11 +583,13 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
       // Clear any previous error state
       setStreamError(false);
       setStreamErrorMessage("");
+      logic.clearNotifiedError();
       await serverAPI.callPluginMethod('clear_stream_error', {});
       
       setStreaming(true);
       const result = await serverAPI.callPluginMethod('start_streaming', {});
       if (result.result) {
+        logic.startBackgroundErrorMonitor();
         const platformOption = PLATFORM_OPTIONS.find(p => p.data === selectedPlatform);
         const platformName = platformOption?.label || "RTMP";
         logic.notify("Stream Started", 1500, `Now live on ${platformName}!`);
@@ -526,6 +599,8 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
         logic.notify("Stream Failed", 2000, "Could not start stream");
       }
     } else {
+      logic.stopBackgroundErrorMonitor();
+      logic.clearNotifiedError();
       await serverAPI.callPluginMethod('stop_streaming', {});
       setStreaming(false);
       setStreamError(false);
@@ -546,25 +621,47 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
     logic.updateNoiseReductionPercent(noiseReductionPercent);
   };
 
-  // Active background microphone polling while microphone is enabled
+  // Active microphone polling while panel is mounted and microphone is enabled
   useEffect(() => {
     if (!microphoneEnabled) return;
+    let cancelled = false;
+    let inFlight = false;
     const interval = setInterval(async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       try {
         const updated = await logic.getParsedMicSources();
+        if (cancelled) return;
         if (updated && updated.length > 0) {
-          setMicSourcesList(updated);
+          setMicSourcesList((prev) => {
+            if (
+              prev.length === updated.length &&
+              prev.every((item, idx) => item.data === updated[idx].data && item.label === updated[idx].label)
+            ) {
+              return prev;
+            }
+            return updated;
+          });
           setMicSource((current) => {
             const exists = updated.find(s => s.data === current.data);
-            return exists || updated[0];
+            const next = exists || updated[0];
+            if (next.data === current.data && next.label === current.label) {
+              return current;
+            }
+            return next;
           });
         }
       } catch (err) {
         console.error("Background mic poll error", err);
+      } finally {
+        inFlight = false;
       }
     }, 4000);
-    return () => clearInterval(interval);
-  }, [microphoneEnabled]);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [microphoneEnabled, logic]);
 
   const detectMicrophones = async () => {
     setIsDetectingMics(true);
@@ -622,32 +719,50 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
     }
   };
 
-  // Update stream duration every second when streaming
+  // Update stream duration every second when streaming (while panel is mounted)
   useEffect(() => {
-    let interval: NodeJS.Timeout | null = null;
+    let cancelled = false;
+    let inFlight = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
     
     // Poll for stream status every second when streaming, every 2 seconds otherwise
     const pollInterval = isStreaming ? 1000 : 2000;
     
     interval = setInterval(async () => {
-      const status = await serverAPI.callPluginMethod('get_stream_status', {});
-      const statusResult = status.result as { streaming: boolean; error: boolean; error_message: string; duration: number } | null;
-      
-      if (statusResult) {
-        // Update streaming state if it changed (e.g., process crashed)
-        if (statusResult.streaming !== isStreaming) {
-          setStreaming(statusResult.streaming);
-        }
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const status = await serverAPI.callPluginMethod('get_stream_status', {});
+        if (cancelled) return;
+        const statusResult = status.result as { streaming: boolean; error: boolean; error_message: string; duration: number } | null;
         
-        // Update duration
-        setStreamDuration(statusResult.duration);
-        
-        // Handle errors
-        if (statusResult.error && !streamError) {
-          setStreamError(true);
-          setStreamErrorMessage(statusResult.error_message || "Stream connection lost");
-          logic.notify("Stream Error", 5000, statusResult.error_message || "Stream connection lost");
+        if (statusResult) {
+          // Update streaming state if it changed (e.g., process crashed)
+          if (statusResult.streaming !== isStreaming) {
+            setStreaming(statusResult.streaming);
+          }
+
+          if (statusResult.streaming) {
+            logic.startBackgroundErrorMonitor();
+          } else {
+            logic.stopBackgroundErrorMonitor();
+          }
+          
+          // Update duration
+          setStreamDuration(statusResult.duration);
+          
+          // Handle errors
+          if (statusResult.error && !streamError) {
+            const msg = statusResult.error_message || "Stream connection lost";
+            setStreamError(true);
+            setStreamErrorMessage(msg);
+            logic.notifyStreamErrorOnce(msg);
+          }
         }
+      } catch (err) {
+        console.error("Stream status poll error", err);
+      } finally {
+        inFlight = false;
       }
     }, pollInterval);
 
@@ -657,12 +772,17 @@ const DeckyStreamer: VFC<{ serverAPI: ServerAPI, logic: DeckyStreamerLogic }> = 
     }
 
     return () => {
+      cancelled = true;
       if (interval) clearInterval(interval);
     };
   }, [isStreaming, serverAPI, streamError, logic]);
 
   useEffect(() => {
-    initState();
+    let cancelled = false;
+    initState(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (isLoading) {
@@ -1174,8 +1294,7 @@ export default definePlugin((serverApi: ServerAPI) => {
     content: <DeckyStreamer serverAPI={serverApi} logic={logic} />,
     icon: <FaBroadcastTower />,
     onDismount() {
-      // Cleanup if needed
+      logic.stopBackgroundErrorMonitor();
     },
-    alwaysRender: true
   };
 });
