@@ -558,6 +558,7 @@ class Plugin:
     _last_error_message: str = ""
     _stream_session_id: str = ""
     _stderr_last_mtime: float = 0.0
+    _health_process = None  # psutil.Process for the gst subprocess, reused so cpu_percent() has a baseline
     _watchdog_tick: int = 0
     _user_requested_stop: bool = False
     _recovery_pending: bool = False
@@ -676,7 +677,12 @@ class Plugin:
                     # Periodically capture process health and stderr tail for postmortem diagnostics.
                     if self._watchdog_tick % 5 == 0:
                         try:
-                            proc = psutil.Process(self._streaming_process.pid)
+                            if self._health_process is None or self._health_process.pid != self._streaming_process.pid:
+                                # cpu_percent(interval=None) measures since the previous call on the same object,
+                                # so a new Process reads 0.0 once; later samples reuse it and report real usage.
+                                self._health_process = psutil.Process(self._streaming_process.pid)
+                                self._health_process.cpu_percent(interval=None)
+                            proc = self._health_process
                             cpu_pct = proc.cpu_percent(interval=None)
                             rss_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
                             logger.info(
